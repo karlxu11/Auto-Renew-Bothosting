@@ -86,23 +86,24 @@ jobs:
         env:
           VPNGATE_COUNTRY: JP
           VPNGATE_EXCLUDE_KEYWORD: public
-          VPNGATE_WAIT_SECONDS: '100'
+          VPNGATE_WAIT_SECONDS:  '60'
         run: |
           set -euo pipefail
           compose=(docker compose -p bothosting-vpngate -f .github/vpngate-compose.yml)
           # 基础镜像已经在上一步拉取，构建阶段直接使用本地缓存。
           "${compose[@]}" build
-          for attempt in 1 2 3; do
-            echo "VPNGate 连接尝试 ${attempt}/3"
-            # 复用正在运行的容器，保留 Runner 对故障节点的隔离记录。
+          for attempt in 1 2 3 4 5; do
+            echo "VPNGate 连接尝试 ${attempt}/5"
+            # 每轮失败后重建容器，强制重新拉取节点列表并换节点。
             if "${compose[@]}" up -d && python3 scripts/wait_for_vpngate.py; then
               exit 0
             fi
-            if [ "$attempt" -lt 3 ]; then
+            if [ "$attempt" -lt 5 ]; then
+              "${compose[@]}" down --remove-orphans || true
               sleep 5
             fi
           done
-          echo "::error::VPNGate 三轮尝试均未建立可用的代理连接。"
+          echo "::error::VPNGate 五轮尝试均未建立可用的代理连接。"
           exit 1
 
       - name: 🚀 续期或回写代理启动失败
