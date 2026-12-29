@@ -45,71 +45,53 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk
-          pip install seleniumbase 'requests[socks]'
+          pip install seleniumbase 'requests[socks]' pyyaml
           seleniumbase install chromedriver
 
-      - name: 📥 准备 VPNGate SOCKS 服务
+      - name: 📥 下载 sing-box
         env:
-          VPNGATE_TO_SOCKS_REF: 337dbaffbfdf69df65f0fc8bdcf6517e45ca18db
+          SING_BOX_VERSION: '1.11.15'
         run: |
           set -euo pipefail
-          git clone --no-checkout --filter=blob:none https://github.com/shenyanshu/vpngate-to-socks.git vpngate-to-socks
-          git -C vpngate-to-socks fetch --depth 1 origin "$VPNGATE_TO_SOCKS_REF"
-          git -C vpngate-to-socks checkout --detach "$VPNGATE_TO_SOCKS_REF"
-          git -C vpngate-to-socks apply "$GITHUB_WORKSPACE/.github/vpngate-selection.patch"
-          git -C vpngate-to-socks apply "$GITHUB_WORKSPACE/.github/vpngate-recovery.patch"
+          curl -fsSL -o /tmp/sing-box.tar.gz \
+            "https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-linux-amd64.tar.gz"
+          tar -xzf /tmp/sing-box.tar.gz -C /tmp
+          install -m 0755 "/tmp/sing-box-${SING_BOX_VERSION}-linux-amd64/sing-box" /tmp/sing-box
+          /tmp/sing-box version
 
-      - name: 🧱 预拉取 VPNGate 构建镜像
-        run: |
-          set -euo pipefail
-
-          # Docker Hub 的 token 服务偶发连接重置；预拉取失败时使用退避重试。
-          for image in golang:1.26-alpine3.22 alpine:3.22; do
-            for attempt in 1 2 3 4 5; do
-              if docker pull "$image"; then
-                break
-              fi
-
-              if [ "$attempt" -eq 5 ]; then
-                echo "无法拉取基础镜像：$image"
-                exit 1
-              fi
-
-              delay=$((attempt * 20))
-              echo "拉取 $image 失败，将在 ${delay}s 后重试（第 ${attempt}/5 次）"
-              sleep "$delay"
-            done
-          done
-
-      - name: 🚇 启动并验证 VPNGate SOCKS5 代理
-        id: vpngate_connect
+      - name: 🚇 选 UR 家宽节点并启动本地 SOCKS
+        id: ur_connect
         env:
-          VPNGATE_COUNTRY: JP
-          VPNGATE_EXCLUDE_KEYWORD: public
-          VPNGATE_WAIT_SECONDS:  '60'
+          # 订阅地址只从 Secret 读，绝不写进公开仓库；日志只打节点名和出口 IP
+          UR_SUB_URL: ${{ secrets.UR_SUB_URL }}
         run: |
           set -euo pipefail
-          compose=(docker compose -p bothosting-vpngate -f .github/vpngate-compose.yml)
-          # 基础镜像已经在上一步拉取，构建阶段直接使用本地缓存。
-          "${compose[@]}" build
-          for attempt in 1 2 3 4 5; do
-            echo "VPNGate 连接尝试 ${attempt}/5"
-            # 每轮失败后重建容器，强制重新拉取节点列表并换节点。
-            if "${compose[@]}" up -d && python3 scripts/wait_for_vpngate.py; then
+          if [ -z "${UR_SUB_URL:-}" ]; then
+            echo "::error::未配置 UR_SUB_URL Secret（仓库 Settings → Secrets and variables → Actions）。"
+            exit 1
+          fi
+          # 拉最新订阅、逐个测 10 个节点出口、选第一个可用的，生成 singbox.json
+          python3 pick_ur.py
+          nohup /tmp/sing-box run -c singbox.json > singbox.log 2>&1 &
+          # 等本地 SOCKS 10081 就绪（避开 10080，app.py 会把 10080 误判为 VPNGate）
+          for i in $(seq 1 30); do
+            if curl -s --max-time 10 --socks5-hostname 127.0.0.1:10081 \
+                 "http://ip-api.com/json/?fields=status,countryCode,isp,query,hosting"; then
+              echo
+              echo "UR 家宽 SOCKS 已就绪"
               exit 0
             fi
-            if [ "$attempt" -lt 5 ]; then
-              "${compose[@]}" down --remove-orphans || true
-              sleep 5
-            fi
+            sleep 2
           done
-          echo "::error::VPNGate 五轮尝试均未建立可用的代理连接。"
+          echo "::error::sing-box 本地 SOCKS 未就绪，见 singbox.log"
+          cat singbox.log || true
           exit 1
 
       - name: 🚀 续期或回写代理启动失败
         if: ${{ !cancelled() && steps.renew_dependencies.outcome == 'success' }}
         env:
-          VPNGATE_STARTUP_FAILED: ${{ steps.vpngate_connect.outcome != 'success' }}
+          VPNGATE_STARTUP_FAILED: ${{ steps.ur_connect.outcome != 'success' }}
+          PROXY_SERVER: socks5://127.0.0.1:10081
           EMAIL: ${{ secrets.EMAIL }}
           BOT_HOSTING_PASSWORD: ${{ secrets.BOT_HOSTING_PASSWORD }}
           BOT_HOSTING_ACCOUNTS: ${{ secrets.BOT_HOSTING_ACCOUNTS }}
@@ -125,17 +107,16 @@ jobs:
             xvfb-run --auto-servernum python3 app.py 2>&1 | tee renew.log
           fi
 
-      - name: 🧾 输出 VPNGate 服务日志
+      - name: 🧾 输出 sing-box 日志
         if: always()
         run: |
-          docker compose -p bothosting-vpngate \
-            -f .github/vpngate-compose.yml logs --tail=160 || true
+          tail -n 160 singbox.log || true
 
       - name: 🧽 清理进程和临时文件
         if: always()
         run: |
-          docker compose -p bothosting-vpngate \
-            -f .github/vpngate-compose.yml down --remove-orphans || true
+          pkill -f 'sing-box run' || true
+          rm -f singbox.json .proxy_env
           pkill -f chromedriver || true
           pkill -f chrome || true
           pkill -f Xvfb || true
