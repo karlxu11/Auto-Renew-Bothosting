@@ -2,3 +2,9 @@
 __pycache__/
 *.py[cod]
 failure_*.png
+.proxy_env
+singbox.json
+sing-box
+singbox.log
+.venv/
+downloaded_files/
